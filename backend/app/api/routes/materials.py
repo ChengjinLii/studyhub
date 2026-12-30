@@ -25,6 +25,8 @@ from app.api.deps import (
 from app.core.db import get_db_session
 from app.core.public_read_cache import PublicReadCache, cache_if_anonymous_async, invalidate_prefixes
 from app.core.rate_limit import client_key_for_request
+from app.core.traffic_guard import asset_budget
+from app.core.preview_cache import read_preview
 from app.core.response import api_ok
 from app.core.security import AuthContext
 from app.core.upload_validation import detect_upload_size
@@ -549,6 +551,7 @@ def download_material(
     session: Session = Depends(get_db_session),
     service: MaterialsService = Depends(get_materials_service),
 ) -> dict[str, object]:
+    asset_budget(service.settings, "downloads", str(auth.user_id), 60)
     data = service.generate_download(session, id, user_id=auth.user_id or 0, role_mask=auth.role_mask)
     _invalidate_material_download_caches()
     return api_ok(data)
@@ -562,6 +565,7 @@ def batch_download(
     session: Session = Depends(get_db_session),
     service: MaterialsService = Depends(get_materials_service),
 ) -> dict[str, object]:
+    asset_budget(service.settings, "batch-downloads", str(auth.user_id), 12)
     data = service.generate_batch_downloads(session, payload.materialIds, user_id=auth.user_id or 0, role_mask=auth.role_mask)
     _invalidate_material_download_caches()
     return api_ok(data)
@@ -575,6 +579,7 @@ def material_download_asset(
     service: MaterialsService = Depends(get_materials_service),
 ) -> Response:
     material, path, filename = service.resolve_download_asset(session, id, token)
+    asset_budget(service.settings, "download-file", token, 120)
     if path is not None and path.exists():
         return FileResponse(
             path,
@@ -593,10 +598,11 @@ def material_preview_asset(
     service: MaterialsService = Depends(get_materials_service),
 ) -> Response:
     _material, claims = service.resolve_preview_asset(session, id, index, token)
+    asset_budget(service.settings, "preview-image", token, 120)
     if claims.get("kind") == "preview-image" and claims.get("key"):
         key = str(claims["key"])
         try:
-            content = service.asset_store.read_bytes(key, max_size_bytes=service.settings.material_preview_image_max_size_bytes)
+            content = read_preview(service.asset_store, key, service.settings.material_preview_image_max_size_bytes)
             return Response(
                 content=content,
                 media_type=service.asset_store.guess_media_type(key, default="image/png"),
@@ -616,6 +622,7 @@ def material_custom_preview_asset(
     service: MaterialsService = Depends(get_materials_service),
 ) -> Response:
     path = service.resolve_public_custom_preview_path(session, id, index, token)
+    asset_budget(service.settings, "custom-preview", token, 120)
     return FileResponse(path, media_type=service.asset_store.guess_media_type(path.name, default="image/png"))
 
 

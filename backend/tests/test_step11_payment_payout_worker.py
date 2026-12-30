@@ -155,6 +155,12 @@ def test_step11_payment_query_download_and_creator_metrics(client: TestClient, a
     assert status_before.json()["data"]["status"] == "CREATED"
 
     _notify_order_paid(client, out_trade_no, total_amount="12.00")
+    with session_scope() as session:
+        first_paid = get_finance_repo().find_order_by_out_trade_no(session, out_trade_no).paid_at
+    _notify_order_paid(client, out_trade_no, total_amount="12.00")
+    with session_scope() as session:
+        assert first_paid is not None
+        assert get_finance_repo().find_order_by_out_trade_no(session, out_trade_no).paid_at == first_paid
 
     status_after = client.get("/api/pay/orders/status", params={"orderNo": out_trade_no}, headers=alice_headers)
     assert status_after.status_code == 200

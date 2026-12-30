@@ -6,6 +6,7 @@ import json
 from typing import Any
 
 from fastapi import HTTPException, status
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.core.config import Settings
@@ -249,11 +250,13 @@ class PaymentService:
             session.commit()
             return self.payment_provider.success_response_text()
         if self.settings.alipay_app_id and app_id != self.settings.alipay_app_id:
+            get_runtime_metrics().record_security_event(event="payment_callback_rejected", reason="app_id")
             notification.process_result = "APP_ID_MISMATCH"
             self.finance_repo.save_payment_notification(session, notification)
             session.commit()
             return self.payment_provider.success_response_text()
         if self.settings.alipay_seller_id and seller_id != self.settings.alipay_seller_id:
+            get_runtime_metrics().record_security_event(event="payment_callback_rejected", reason="seller_id")
             notification.process_result = "SELLER_ID_MISMATCH"
             self.finance_repo.save_payment_notification(session, notification)
             session.commit()
@@ -281,11 +284,30 @@ class PaymentService:
 
         amount_cents = parsed_notification.amount_cents
         if amount_cents is not None and int(order.amount or 0) != amount_cents:
+            get_runtime_metrics().record_security_event(event="payment_callback_rejected", reason="amount")
             notification.process_result = "AMOUNT_MISMATCH"
             self.finance_repo.save_payment_notification(session, notification)
             session.commit()
             return self.payment_provider.success_response_text()
 
+        # Re-read under a row lock: a concurrent notification may already have settled it.
+        current = session.execute(
+            select(OrderRecord.status, OrderRecord.trade_no, OrderRecord.out_trade_no, OrderRecord.amount)
+            .where(OrderRecord.id == order.id).with_for_update()
+        ).one()
+        if current.out_trade_no != out_trade_no or current.amount != order.amount:
+            notification.process_result = "ORDER_CHANGED"
+        elif current.status in PAID_ORDER_STATUSES:
+            notification.processed = bool(trade_no and current.trade_no == trade_no)
+            notification.process_result = "DUPLICATE" if notification.processed else "TRADE_MISMATCH"
+        else:
+            notification.process_result = None
+        if notification.process_result:
+            if not notification.processed:
+                get_runtime_metrics().record_security_event(event="payment_callback_rejected", reason="conflict")
+            self.finance_repo.save_payment_notification(session, notification)
+            session.commit()
+            return self.payment_provider.success_response_text()
         self._mark_order_paid(
             session,
             order,

@@ -3,7 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Response
 from sqlalchemy.orm import Session
 
-from app.api.deps import get_bot_speech_service, require_privileged_auth_context
+from time import time
+from app.api.deps import get_bot_speech_service, get_public_read_cache, require_privileged_auth_context
 from app.core.db import get_db_session
 from app.core.response import api_ok
 from app.core.security import AuthContext
@@ -21,7 +22,9 @@ def get_bot_speech(
     service: BotSpeechService = Depends(get_bot_speech_service),
 ) -> dict[str, object]:
     response.headers["Cache-Control"] = "no-store"
-    return api_ok(service.get_config(session))
+    # Scheduled messages can start or expire without an admin write.
+    config = get_public_read_cache().get_or_set("bot-speech", int(time() // 5), lambda: service.get_config(session))
+    return api_ok(config)
 
 
 @router.put("/api/admin/bot-speech")

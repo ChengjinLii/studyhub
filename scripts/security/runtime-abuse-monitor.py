@@ -6,6 +6,7 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 import hashlib
+import gzip
 import json
 import os
 from pathlib import Path
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import time
 from urllib.request import Request, urlopen
+from urllib.parse import unquote, urlsplit
 
 
 ACCESS_PATTERN = re.compile(
@@ -221,6 +223,7 @@ def parse_application_metrics(body: str) -> dict[str, object]:
 
     process_start: float | None = None
     requests_total = 0
+    rejected = 0
     server_errors_total = 0
     fingerprints: list[dict[str, object]] = []
     for raw_line in body.splitlines():
@@ -245,6 +248,8 @@ def parse_application_metrics(body: str) -> dict[str, object]:
             requests_total += int(value)
             if labels.get("status_code", "").startswith("5"):
                 server_errors_total += int(value)
+        elif name == "studyhub_security_events_total" and labels.get("event") == "payment_callback_rejected":
+            rejected += int(value)
         elif name == "studyhub_errors_total":
             fingerprints.append(
                 {
@@ -260,6 +265,7 @@ def parse_application_metrics(body: str) -> dict[str, object]:
         "available": True,
         "processStartTimeSeconds": process_start,
         "requestsTotal": requests_total,
+        "paymentRejected": rejected,
         "serverErrorsTotal": server_errors_total,
         "errorFingerprints": fingerprints[:20],
     }
@@ -529,7 +535,113 @@ def notify(
     return notification
 
 
+def classify(counts, match, line):
+    path = match["path"].split("?")[0]
+    status = int(match["status"])
+    rest = line[match.end():]
+    size = re.match(r"\d{1,20}\b", rest)
+    if size:
+        counts["originBytes"] += int(size[0])
+    if status == 401 and "login" in path:
+        counts["loginFailures"] += 1
+    if path.startswith("/api/"):
+        timing = re.search(r" upstream_time=([0-9]+(?:\.[0-9]+)?) ", rest)
+        if timing and float(timing[1]) >= 1:
+            counts["slowApi"] += 1
+            if float(timing[1]) >= 10:
+                counts["verySlowApi"] += 1
+            for group in ("materials", "auth", "orders", "bot-speech", "payments"):
+                if path.split("/", 3)[2] == group:
+                    counts["slow:" + group] += 1
+                    break
+
+
+def daily(args, now):
+    if not args.history_dir:
+        return
+    folder = Path(args.history_dir) / "daily"
+    day = now.date() - timedelta(days=1)
+    target = folder / (day.isoformat() + ".json")
+    if target.exists():
+        return
+    counts = Counter()
+    prefix = day.strftime("%d/%b/%Y:")
+    for suffix in ("", ".1", ".2.gz"):
+        source = Path(str(args.access_log) + suffix)
+        if not source.is_file():
+            continue
+        with (gzip.open if suffix.endswith("gz") else open)(source, "rt", errors="replace") as fp:
+            for line in fp:
+                match = ACCESS_PATTERN.match(line)
+                if match and match["timestamp"].startswith(prefix):
+                    counts["requests"] += 1
+                    counts["status" + match["status"]] += 1
+                    classify(counts, match, line)
+    write_json(str(target), {"day": day.isoformat(), **counts})
+    for old in folder.glob("????-??-??.json"):
+        if old.stem <= (day - timedelta(days=args.history_retention_days)).isoformat():
+            old.unlink(missing_ok=True)
+
+
+def storage_usage(previous, now, env_file):
+    last = previous.get("storage") or {}
+    if now.timestamp() < last.get("nextCheck", 0):
+        return last
+    query = """
+from app.core.config import get_settings
+import oss2
+s = get_settings()
+b = oss2.Bucket(oss2.Auth(s.oss_access_key_id, s.oss_access_key_secret),
+                s.oss_endpoint, s.oss_bucket, connect_timeout=3)
+r = b.get_bucket_stat()
+print(r.storage_size_in_bytes, r.object_count)
+"""
+    try:
+        props = subprocess.check_output(
+            ["systemctl", "show", "studyhub-backend.service", "-p", "User", "-p", "WorkingDirectory"],
+            timeout=3, text=True)
+        service = dict(line.split("=", 1) for line in props.splitlines() if "=" in line)
+        backend = Path(service.get("WorkingDirectory", ""))
+        user = service.get("User")
+        if not backend.is_absolute() or not user or user in ("root", "0"):
+            raise ValueError("Missing unprivileged backend service")
+        private = Path(env_file).resolve()
+        result = subprocess.run(
+            ["/usr/sbin/runuser", "-u", user, "--", str(backend.parent / ".venv/bin/python"), "-c", query],
+            env={"PATH": "/usr/bin:/bin", "STUDYHUB_ENVIRONMENT": private.name.removeprefix(".env."),
+                 "STUDYHUB_PRIVATE_DIR_PATH": str(private.parent)},
+            cwd=backend, timeout=10, capture_output=True, text=True, check=True)
+        size, objects = map(int, result.stdout.split())
+        day = now.date().isoformat()
+        base = last["baseline"] if last.get("day") == day else size
+        return dict(day=day, baseline=base, bytes=size, objects=objects, growth=size-base,
+                    nextCheck=now.timestamp()+3600, available=True)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return dict(last, available=False, nextCheck=now.timestamp()+120,
+                    failures=last.get("failures", 0)+1)
+
+
+def database_usage(database_url):
+    try:
+        schema = unquote(urlsplit(database_url).path.lstrip("/"))
+    except ValueError:
+        return {}
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", schema):
+        return {}
+    sql = ("SELECT @@max_connections, (SELECT variable_value FROM performance_schema.global_status "
+           "WHERE variable_name='Threads_connected'), SUM(data_length+index_length) "
+           f"FROM information_schema.tables WHERE table_schema='{schema}'")
+    try:
+        result = subprocess.run(["/usr/bin/mysql", "--no-defaults", "--protocol=socket", "-NBe", sql],
+                                timeout=3, capture_output=True, check=True, text=True)
+        maximum, used, size = map(int, result.stdout.split())
+        return dict(maxConnections=maximum, connections=used, tableBytes=size)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+
+
 def collect_traffic(args: argparse.Namespace, now: datetime) -> dict[str, int]:
+    counts = Counter(originBytes=0, loginFailures=0, slowApi=0, verySlowApi=0)
     cutoff = now - timedelta(seconds=args.window_seconds)
     per_minute: Counter[str] = Counter()
     per_ip_minute: Counter[tuple[str, str]] = Counter()
@@ -550,6 +662,7 @@ def collect_traffic(args: argparse.Namespace, now: datetime) -> dict[str, int]:
         status = int(match.group("status"))
         ip = match.group("ip")
         parsed_requests += 1
+        classify(counts, match, line)
         per_minute[minute] += 1
         per_ip_minute[(ip, minute)] += 1
         statuses[status] += 1
@@ -557,6 +670,7 @@ def collect_traffic(args: argparse.Namespace, now: datetime) -> dict[str, int]:
             rate_limited += 1
     return {
         "requests": parsed_requests,
+        **counts,
         "peakRequestsPerMinute": max(per_minute.values(), default=0),
         "peakRequestsPerIpMinute": max(per_ip_minute.values(), default=0),
         "rateLimited": rate_limited,
@@ -590,6 +704,38 @@ def main() -> int:
     application_metrics = collect_application_metrics(args.metrics_url)
     certificate_days = certificate_days_remaining(args.certificate_file) if args.certificate_file else None
     alerts: dict[str, str] = {}
+    try:
+        daily(args, now)
+    except (OSError, EOFError):
+        alerts["daily_report"] = "failed"
+    settings = load_env_file(args.env_file)
+    database_url = settings.get("STUDYHUB_DATABASE_URL", "")
+    mysql = database_url.startswith(("mysql:", "mysql+"))
+    database = database_usage(database_url) if mysql else {}
+    if mysql and not database:
+        alerts["mysql_metrics"] = "unavailable"
+    elif database and database["connections"] >= database["maxConnections"] * .8:
+        alerts["mysql_connections"] = str(database["connections"])
+    for key, limit in (("slowApi", 5), ("verySlowApi", 1), ("loginFailures", 30),
+                       ("originBytes", 512 * 1024**2)):
+        if traffic[key] >= limit:
+            alerts[key] = str(traffic[key])
+    previous = read_json(args.status_file)
+    storage = storage_usage(previous, now, args.env_file) if args.env_file and settings.get("STUDYHUB_OSS_BUCKET") else {}
+    if storage.get("failures", 0) >= 3:
+        alerts["oss_metrics"] = "unavailable"
+    if storage.get("growth", 0) >= 512 * 1024**2:
+        alerts["oss_growth_bytes"] = str(storage["growth"])
+    if storage.get("bytes", 0) >= 5 * 1024**3:
+        alerts["oss_bytes"] = str(storage["bytes"])
+    last = previous.get("application") or {}
+    until = previous.get("paymentAlertUntil", 0)
+    if "paymentRejected" in application_metrics:
+        baseline = last.get("paymentRejected", 0) if last.get("processStartTimeSeconds") == application_metrics.get("processStartTimeSeconds") else 0
+        if application_metrics["paymentRejected"] > baseline:
+            until = now.timestamp() + 300
+    if until > now.timestamp():
+        alerts["payment_callback_rejected"] = "recent"
 
     if traffic["peakRequestsPerMinute"] >= args.requests_per_minute:
         alerts["requests_per_minute"] = str(traffic["peakRequestsPerMinute"])
@@ -642,6 +788,9 @@ def main() -> int:
         "alerts": [f"{code}={value}" for code, value in sorted(alerts.items())],
         "alertFingerprint": _alert_fingerprint(set(alerts)),
         "application": application_metrics,
+        "database": database,
+        "storage": storage,
+        "paymentAlertUntil": until,
     }
     payload["notification"] = notify(args=args, now=now, alerts=alerts, payload=payload)
     write_json(args.status_file, payload)

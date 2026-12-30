@@ -306,24 +306,37 @@ export default function FloatingSidebar() {
     }
   }, []);
 
-  const refreshBotSpeech = useCallback(async () => {
-    const config = await fetchBotSpeechConfig();
-    setBotSpeech(config);
-  }, []);
-
   useEffect(() => {
     let active = true;
+    let pending = false;
+    let timer: number | undefined;
+    let previous = '';
+    let delay = 60000;
     setSeenSpeechVersions(readSeenSpeechVersions());
-    void refreshBotSpeech().catch(() => {
-      if (active) setBotSpeech(null);
-    });
-    const poll = window.setInterval(() => {
-      if (document.visibilityState === 'visible') void refreshBotSpeech().catch(() => undefined);
-    }, 15_000);
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') void refreshBotSpeech().catch(() => undefined);
+    const refresh = async () => {
+      if (!active || pending || document.visibilityState !== 'visible') return;
+      pending = true;
+      window.clearTimeout(timer);
+      try {
+        const config = await fetchBotSpeechConfig();
+        if (!active) return;
+        const version = JSON.stringify(config);
+        delay = previous === version ? Math.min(180000, delay + 60000) : 60000;
+        if (version !== previous) setBotSpeech(config);
+        previous = version;
+      } catch {
+        delay = Math.min(180000, delay * 2);
+      } finally {
+        pending = false;
+        if (active && document.visibilityState === 'visible') timer = window.setTimeout(refresh, delay);
+      }
     };
-    const handleRefresh = () => void refreshBotSpeech().catch(() => undefined);
+    const handleVisibility = () => {
+      window.clearTimeout(timer);
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    const handleRefresh = () => void refresh();
+    void refresh();
     const handleStorage = (event: StorageEvent) => {
       if (event.key === SPEECH_DISMISSED_STORAGE_KEY) setSeenSpeechVersions(readSeenSpeechVersions());
     };
@@ -332,12 +345,12 @@ export default function FloatingSidebar() {
     window.addEventListener('storage', handleStorage);
     return () => {
       active = false;
-      window.clearInterval(poll);
+      window.clearTimeout(timer);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('bot-speech:refresh', handleRefresh);
       window.removeEventListener('storage', handleStorage);
     };
-  }, [refreshBotSpeech]);
+  }, []);
 
   useEffect(() => {
     const available = botSpeech?.messages || [];

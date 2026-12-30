@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Request, Response
+from app.core.traffic_guard import login_attempt
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_auth_service, require_auth_context
@@ -65,12 +66,14 @@ def issue_registration_ticket(
 @router.post("/api/session")
 @router.post("/api/auth/login")
 def login(
+    request: Request,
     payload: LoginRequestPayload,
     response: Response,
     session: Session = Depends(get_db_session),
     service: AuthService = Depends(get_auth_service),
 ) -> dict[str, object]:
-    return api_ok(service.login(session, payload, response))
+    with login_attempt(service.settings, request, payload.identifier):
+        return api_ok(service.login(session, payload, response))
 
 
 @router.post("/api/dev-session")

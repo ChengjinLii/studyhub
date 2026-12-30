@@ -12,6 +12,11 @@ from app.services.read_support import serialize_datetime
 
 
 class BotSpeechService:
+    @staticmethod
+    def _invalidate_public_messages() -> None:
+        from app.api.deps import get_public_read_cache
+        get_public_read_cache().invalidate_prefix("bot-speech")
+
     def __init__(self, system_repo: SystemRepository) -> None:
         self.system_repo = system_repo
 
@@ -91,6 +96,7 @@ class BotSpeechService:
             self.system_repo.save_bot_speech_config(session, legacy)
         self.system_repo.save_bot_speech_message(session, entity)
         session.commit()
+        self._invalidate_public_messages()
         return self._serialize_message(entity, now=self._now(), include_audit=True)
 
     def update_message(
@@ -115,6 +121,7 @@ class BotSpeechService:
         entity.updated_by_user_id = admin_user_id
         self.system_repo.save_bot_speech_message(session, entity)
         session.commit()
+        self._invalidate_public_messages()
         return self._serialize_message(entity, now=self._now(), include_audit=True)
 
     def revoke_message(self, session: Session, *, message_id: int, admin_user_id: int) -> dict[str, object]:
@@ -126,6 +133,7 @@ class BotSpeechService:
             entity.updated_by_user_id = admin_user_id
             self.system_repo.save_bot_speech_message(session, entity)
             session.commit()
+            self._invalidate_public_messages()
         return self._serialize_message(entity, now=self._now(), include_audit=True)
 
     def update_config(
@@ -148,6 +156,7 @@ class BotSpeechService:
         entity.updated_by_user_id = admin_user_id
         self.system_repo.save_bot_speech_config(session, entity)
         session.commit()
+        self._invalidate_public_messages()
         return self.get_config(session)
 
     def _validate_payload(self, payload: BotSpeechMessagePayload) -> tuple[datetime | None, datetime | None]:

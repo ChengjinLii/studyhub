@@ -426,6 +426,8 @@ def get_optional_auth_context(
     if token_session_version != current_session_version:
         return None
     role_mask = user.role_mask
+    if has_role(role_mask, ROLE_ADMIN) or has_role(role_mask, ROLE_DEVELOPER):
+        request.state.audit_operator = user_id
 
     return AuthContext(
         user_id=user_id,

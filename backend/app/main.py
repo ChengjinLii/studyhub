@@ -258,14 +258,19 @@ def create_app() -> FastAPI:
                 duration_seconds=duration_seconds,
             )
             if route_path not in settings.resolved_access_log_skip_paths:
+                operator = getattr(request.state, "audit_operator", None)
+                if operator and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+                    logger.info("privileged_write user_id=%s method=%s route=%s status=%s",
+                                operator, request.method, metric_route, status_code)
                 log_level = logging.ERROR if status_code >= 500 else logging.INFO
                 logger.log(
                     log_level,
-                    "HTTP request completed status=%s duration_ms=%.2f db_query_count=%s db_query_ms=%.2f",
+                    "HTTP request completed status=%s duration_ms=%.2f db_query_count=%s db_query_ms=%.2f route=%s",
                     status_code,
                     duration_ms,
                     sql_timing.count,
                     sql_timing.seconds * 1000,
+                    metric_route,
                     extra={
                         "event": "http_request",
                         "environment": settings.environment,

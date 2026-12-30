@@ -123,17 +123,13 @@ export const deleteExpiredServerPublicApiCache = () => {
 };
 
 export const pruneServerPublicApiCache = () => {
-  deleteExpiredServerPublicApiCache();
   const cache = publicApiCacheStore();
+  if (cache.size < PUBLIC_API_CACHE_MAX_ENTRIES) return;
+  deleteExpiredServerPublicApiCache();
   if (cache.size < PUBLIC_API_CACHE_MAX_ENTRIES) {
     return;
   }
-  let firstKey: string | undefined;
-  cache.forEach((_entry, entryKey) => {
-    if (!firstKey) {
-      firstKey = entryKey;
-    }
-  });
+  const firstKey = cache.keys().next().value;
   if (firstKey) {
     cache.delete(firstKey);
   }
@@ -161,7 +157,7 @@ export const hasServerPublicApiCache = (key: string) => {
 
 export const writeServerPublicApiCache = <T,>(key: string, value: T) => {
   const now = Date.now();
-  pruneServerPublicApiCache();
+  if (!publicApiCacheStore().has(key)) pruneServerPublicApiCache();
   publicApiCacheStore().set(key, {
     expiresAt: now + PUBLIC_API_CACHE_TTL_MS,
     staleUntil: now + PUBLIC_API_CACHE_TTL_MS + PUBLIC_API_CACHE_STALE_WHILE_REVALIDATE_MS,

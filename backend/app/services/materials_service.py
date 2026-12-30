@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import hashlib
 import json
+import logging
+from time import perf_counter
 from pathlib import Path
 from typing import Any
 
@@ -764,6 +766,7 @@ class MaterialsService(MaterialSecurityPolicyMixin, MaterialsStorageMutationMixi
         material = self._load_accessible_material(session, material_id, operator_id, can_manage_all, require_owner=True)
         if not can_manage_all and is_moderation_locked(material):
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="资料不存在")
+        started = perf_counter()
         file_upload = zip_file or markdown_file
         release_status = material.status or "VISIBLE"
         release_review_status = material.review_status
@@ -787,6 +790,7 @@ class MaterialsService(MaterialSecurityPolicyMixin, MaterialsStorageMutationMixi
                 is_create=False,
                 storage_mutation=storage_mutation,
             )
+            applied = perf_counter()
             if file_upload is not None:
                 self._queue_material_security_scan(
                     session,
@@ -798,11 +802,16 @@ class MaterialsService(MaterialSecurityPolicyMixin, MaterialsStorageMutationMixi
             self.material_repo.add_version(session, material_id=material.id, version_label=f"v{version_index}.0")
             self.material_repo.save_material(session, material)
             session.commit()
+            committed = perf_counter()
         except Exception:
             session.rollback()
             storage_mutation.rollback()
             raise
         storage_mutation.finalize()
+        logging.getLogger(__name__).info(
+            "material_edit prepare_ms=%.1f persist_ms=%.1f cleanup_ms=%.1f",
+            (applied - started) * 1000, (committed - applied) * 1000, (perf_counter() - committed) * 1000,
+        )
         self.invalidate_material_summary_cache()
         return self.get_detail(session, operator_id, material.id, can_manage_all)
 
